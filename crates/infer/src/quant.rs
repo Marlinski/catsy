@@ -90,16 +90,43 @@ pub fn quantize_q8(x: &[f32]) -> Q8 {
     let mut d = Vec::with_capacity(nb);
     let mut q = vec![0i8; x.len()];
     for b in 0..nb {
-        let blk = &x[b * QK..(b + 1) * QK];
+        d.push(quantize_block(&x[b * QK..(b + 1) * QK], &mut q[b * QK..(b + 1) * QK]));
+    }
+    Q8 { d, q }
+}
+
+/// One Q8_0 block: writes 32 int8 values, returns the scale (rounded to f16
+/// precision, like the file's blocks).
+#[inline]
+pub fn quantize_block(blk: &[f32], q: &mut [i8]) -> f32 {
+    debug_assert!(blk.len() == QK && q.len() == QK);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline; both slices hold QK = 32 elements.
+    unsafe {
+        use std::arch::aarch64::*;
+        let v: [float32x4_t; 8] = std::array::from_fn(|i| vld1q_f32(blk.as_ptr().add(4 * i)));
+        let mut m = vabsq_f32(v[0]);
+        for x in &v[1..] {
+            m = vmaxq_f32(m, vabsq_f32(*x));
+        }
+        let s = vmaxvq_f32(m) / 127.0;
+        let inv = vdupq_n_f32(if s > 0.0 { 1.0 / s } else { 0.0 });
+        let i: [int32x4_t; 8] = std::array::from_fn(|k| vcvtaq_s32_f32(vmulq_f32(v[k], inv)));
+        let h: [int16x8_t; 4] = std::array::from_fn(|k| vcombine_s16(vqmovn_s32(i[2 * k]), vqmovn_s32(i[2 * k + 1])));
+        vst1q_s8(q.as_mut_ptr(), vcombine_s8(vqmovn_s16(h[0]), vqmovn_s16(h[1])));
+        vst1q_s8(q.as_mut_ptr().add(16), vcombine_s8(vqmovn_s16(h[2]), vqmovn_s16(h[3])));
+        f16_to_f32(f32_to_f16(s))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
         let s = amax / 127.0;
         let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
-        for (o, v) in q[b * QK..(b + 1) * QK].iter_mut().zip(blk) {
+        for (o, v) in q.iter_mut().zip(blk) {
             *o = (v * inv).round() as i8;
         }
-        d.push(f16_to_f32(f32_to_f16(s))); // same precision as the file's blocks
+        f16_to_f32(f32_to_f16(s))
     }
-    Q8 { d, q }
 }
 
 /// A 2-D weight matrix `[rows][cols]` borrowed from the model file.

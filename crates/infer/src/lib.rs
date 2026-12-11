@@ -13,3 +13,4 @@ pub mod session;
 pub mod quant;
 pub mod tokenizer;
 pub mod whisper;
+pub mod kokoro;

@@ -400,25 +400,28 @@ pub struct KvCache {
     pub capacity: usize,
 }
 
+/// One layer's keys and values, stored as f16 bits: half the memory traffic
+/// of f32 in attention and half the size on disk. Keys and values are
+/// RMS-normed in Gemma, well inside f16's range.
 struct LayerKv {
     dim: usize,
-    k: Vec<f32>,
-    v: Vec<f32>,
+    k: Vec<u16>,
+    v: Vec<u16>,
 }
 
 impl LayerKv {
-    fn k(&self, p: usize) -> &[f32] {
+    fn k(&self, p: usize) -> &[u16] {
         &self.k[p * self.dim..(p + 1) * self.dim]
     }
-    fn v(&self, p: usize) -> &[f32] {
+    fn v(&self, p: usize) -> &[u16] {
         &self.v[p * self.dim..(p + 1) * self.dim]
     }
 }
 
 impl KvCache {
-    /// Bytes of one position across all owning layers (K then V, f32).
+    /// Bytes of one position across all owning layers (K then V, f16).
     pub fn record_size(&self) -> usize {
-        self.layers.iter().map(|l| l.dim * 8).sum()
+        self.layers.iter().map(|l| l.dim * 4).sum()
     }
 
     pub fn write_record(&self, pos: usize, out: &mut Vec<u8>) {
@@ -430,14 +433,14 @@ impl KvCache {
     }
 
     pub fn read_record(&mut self, pos: usize, bytes: &[u8]) {
-        let mut it = bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()));
+        let mut it = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
         for l in &mut self.layers {
             let d = l.dim;
             for x in &mut l.k[pos * d..(pos + 1) * d] {
-                *x = it.next().unwrap_or(0.0);
+                *x = it.next().unwrap_or(0);
             }
             for x in &mut l.v[pos * d..(pos + 1) * d] {
-                *x = it.next().unwrap_or(0.0);
+                *x = it.next().unwrap_or(0);
             }
         }
     }
@@ -447,7 +450,7 @@ impl KvCache {
             .kv_layout()
             .into_iter()
             .map(|d| match d {
-                Some(dim) => LayerKv { dim, k: vec![0.0; dim * capacity], v: vec![0.0; dim * capacity] },
+                Some(dim) => LayerKv { dim, k: vec![0; dim * capacity], v: vec![0; dim * capacity] },
                 None => LayerKv { dim: 0, k: vec![], v: vec![] },
             })
             .collect();
@@ -456,8 +459,9 @@ impl KvCache {
 
     fn put(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
         let l = &mut self.layers[layer];
-        l.k[pos * l.dim..(pos + 1) * l.dim].copy_from_slice(k);
-        l.v[pos * l.dim..(pos + 1) * l.dim].copy_from_slice(v);
+        let d = l.dim;
+        l.k[pos * d..(pos + 1) * d].iter_mut().zip(k).for_each(|(h, x)| *h = crate::quant::f32_to_f16(*x));
+        l.v[pos * d..(pos + 1) * d].iter_mut().zip(v).for_each(|(h, x)| *h = crate::quant::f32_to_f16(*x));
     }
 }
 
@@ -543,6 +547,8 @@ fn attention(q: &[Vec<f32>], kv: &LayerKv, pos0: usize, window: usize, nh: usize
             p[qi * stride] = f32::NEG_INFINITY;
         }
         let mut sc = vec![0f32; qn * ATT_BLOCK];
+        // K/V stay f16 and are widened inside the tiles: converting a block
+        // into f32 scratch first measured slower (extra memory traffic)
         let mut bs = a;
         while bs < b {
             let n = ATT_BLOCK.min(b - bs);
@@ -554,8 +560,8 @@ fn attention(q: &[Vec<f32>], kv: &LayerKv, pos0: usize, window: usize, nh: usize
                 let qs: [&[f32]; 4] = std::array::from_fn(|i| qv((qi + i).min(nq - 1)));
                 let mut j = 0;
                 while j < n {
-                    let ks: [&[f32]; 4] = std::array::from_fn(|i| kv.k(bs + (j + i).min(n - 1)));
-                    let t = crate::math::dot4x4(qs, ks);
+                    let ks: [&[u16]; 4] = std::array::from_fn(|i| kv.k(bs + (j + i).min(n - 1)));
+                    let t = crate::math::dot4x4_h(qs, ks);
                     for a in 0..4.min(nq - qi) {
                         for c in 0..4.min(n - j) {
                             sc[(qi + a) * ATT_BLOCK + j + c] = t[a][c];
@@ -598,14 +604,14 @@ fn attention(q: &[Vec<f32>], kv: &LayerKv, pos0: usize, window: usize, nh: usize
                 st[1] += sum;
             }
             // weighted values, 4 queries at a time: each V load feeds 4 accumulators
-            let vs: Vec<&[f32]> = (0..n).map(|j| kv.v(bs + j)).collect();
+            let vs: Vec<&[u16]> = (0..n).map(|j| kv.v(bs + j)).collect();
             let mut qi = 0;
             while qi < nq {
                 let m = 4.min(nq - qi);
                 let ws: [&[f32]; 4] = std::array::from_fn(|i| &sc[(qi + i.min(m - 1)) * ATT_BLOCK..(qi + i.min(m - 1)) * ATT_BLOCK + n]);
                 let (head, _) = p.split_at_mut((qi + m) * stride);
                 let mut accs: Vec<&mut [f32]> = head[qi * stride..].chunks_mut(stride).map(|c| &mut c[2..]).collect();
-                crate::math::weighted_sum4(&mut accs, ws, &vs);
+                crate::math::weighted_sum4_h(&mut accs, ws, &vs);
                 qi += 4;
             }
             bs += n;

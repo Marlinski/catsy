@@ -14,7 +14,7 @@
 
 use crate::gguf::DType;
 use crate::pool::Pool;
-use crate::quant::{Matrix, QK, SyncPtr, f16_to_f32, quantize_q8};
+use crate::quant::{Matrix, QK, SyncPtr, f16_to_f32};
 
 pub struct Packed {
     pub dtype: DType,
@@ -85,73 +85,180 @@ pub struct PairedActs {
     n: usize,
 }
 
+thread_local! {
+    /// Reused buffers: products run hundreds of times per utterance, and
+    /// large allocations go straight to mmap/munmap on Android (scudo's
+    /// secondary allocator), faulting fresh zeroed pages on every call.
+    static SPARE: std::cell::RefCell<(Vec<Vec<f32>>, Vec<Vec<i8>>)> = const { std::cell::RefCell::new((vec![], vec![])) };
+}
+
+/// A zeroed f32 buffer of `len`, recycled when possible.
+pub(crate) fn take_f32(len: usize) -> Vec<f32> {
+    let mut v = SPARE.with(|s| s.borrow_mut().0.pop()).unwrap_or_default();
+    v.clear();
+    v.resize(len, 0.0);
+    v
+}
+
+pub(crate) fn give_f32(v: Vec<f32>) {
+    SPARE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.0.len() < 16 {
+            s.0.push(v);
+        }
+    });
+}
+
+fn take_i8(len: usize) -> Vec<i8> {
+    let mut v = SPARE.with(|s| s.borrow_mut().1.pop()).unwrap_or_default();
+    v.clear();
+    v.resize(len, 0);
+    v
+}
+
+impl Drop for PairedActs {
+    fn drop(&mut self) {
+        let (d, q) = (std::mem::take(&mut self.d), std::mem::take(&mut self.q));
+        give_f32(d);
+        SPARE.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.1.len() < 4 {
+                s.1.push(q);
+            }
+        });
+    }
+}
+
 impl PairedActs {
     pub fn new(xs: &[&[f32]]) -> Self {
         let n = xs.len();
         let cols = xs[0].len();
         let nb = cols / QK;
         let pairs = n.div_ceil(2);
-        let mut qx: Vec<crate::quant::Q8> = xs.iter().map(|_| crate::quant::Q8 { d: vec![], q: vec![] }).collect();
-        crate::math::par_each_mut(&mut qx, |t, q| *q = quantize_q8(xs[t]));
-        let mut d = vec![0f32; pairs * nb * 4];
-        let mut q = vec![0i8; pairs * nb * 64];
-        for p in 0..pairs {
-            let a = &qx[2 * p];
-            let b = &qx[(2 * p + 1).min(n - 1)];
-            for blk in 0..nb {
-                let o = (p * nb + blk) * 4;
-                d[o..o + 4].copy_from_slice(&[a.d[blk], b.d[blk], a.d[blk], b.d[blk]]);
-                let dst = &mut q[(p * nb + blk) * 64..(p * nb + blk + 1) * 64];
-                for k in 0..4 {
-                    dst[k * 16..k * 16 + 8].copy_from_slice(&a.q[blk * QK + k * 8..blk * QK + k * 8 + 8]);
-                    dst[k * 16 + 8..k * 16 + 16].copy_from_slice(&b.q[blk * QK + k * 8..blk * QK + k * 8 + 8]);
+        let mut d = take_f32(pairs * nb * 4);
+        let mut q = take_i8(pairs * nb * 64);
+        let (dp, qp) = (SyncPtr(d.as_mut_ptr()), SyncPtr(q.as_mut_ptr()));
+        // quantize each pair's two tokens block by block, straight into the
+        // smmla layout: (t0 t1 t0 t1) scales, 8-byte runs of t0 / t1
+        let per = 8; // pairs per work item
+        Pool::global().run(pairs.div_ceil(per), &|it| {
+            let mut ta = [0i8; QK];
+            let mut tb = [0i8; QK];
+            for p in it * per..((it + 1) * per).min(pairs) {
+                let a = xs[2 * p];
+                let b = xs[(2 * p + 1).min(n - 1)];
+                // SAFETY: pair p owns its blocks of d and q.
+                let (d, q) = unsafe { (std::slice::from_raw_parts_mut(dp.at(p * nb * 4), nb * 4), std::slice::from_raw_parts_mut(qp.at(p * nb * 64), nb * 64)) };
+                for blk in 0..nb {
+                    let da = crate::quant::quantize_block(&a[blk * QK..(blk + 1) * QK], &mut ta);
+                    let db = crate::quant::quantize_block(&b[blk * QK..(blk + 1) * QK], &mut tb);
+                    d[blk * 4..blk * 4 + 4].copy_from_slice(&[da, db, da, db]);
+                    let dst = &mut q[blk * 64..(blk + 1) * 64];
+                    for k in 0..4 {
+                        dst[k * 16..k * 16 + 8].copy_from_slice(&ta[k * 8..k * 8 + 8]);
+                        dst[k * 16 + 8..k * 16 + 16].copy_from_slice(&tb[k * 8..k * 8 + 8]);
+                    }
                 }
             }
-        }
+        });
         PairedActs { pairs, nb, d, q, n }
+    }
+
+    /// Activations given block by block, already quantized: `block(t, b, q)`
+    /// writes token t's block b (32 values) into `q` and returns its scale.
+    /// Convolutions use this to build their im2col from an input quantized
+    /// once, copying int8 blocks instead of re-quantizing every tap.
+    pub fn from_blocks(n: usize, nb: usize, block: &(dyn Fn(usize, usize, &mut [i8; QK]) -> f32 + Sync)) -> Self {
+        let pairs = n.div_ceil(2);
+        let mut d = take_f32(pairs * nb * 4);
+        let mut q = take_i8(pairs * nb * 64);
+        let (dp, qp) = (SyncPtr(d.as_mut_ptr()), SyncPtr(q.as_mut_ptr()));
+        let per = 8;
+        Pool::global().run(pairs.div_ceil(per), &|it| {
+            let mut ta = [0i8; QK];
+            let mut tb = [0i8; QK];
+            for p in it * per..((it + 1) * per).min(pairs) {
+                let (a, b) = (2 * p, (2 * p + 1).min(n - 1));
+                // SAFETY: pair p owns its blocks of d and q.
+                let (d, q) = unsafe { (std::slice::from_raw_parts_mut(dp.at(p * nb * 4), nb * 4), std::slice::from_raw_parts_mut(qp.at(p * nb * 64), nb * 64)) };
+                for blk in 0..nb {
+                    let da = block(a, blk, &mut ta);
+                    let db = block(b, blk, &mut tb);
+                    d[blk * 4..blk * 4 + 4].copy_from_slice(&[da, db, da, db]);
+                    let dst = &mut q[blk * 64..(blk + 1) * 64];
+                    for k in 0..4 {
+                        dst[k * 16..k * 16 + 8].copy_from_slice(&ta[k * 8..k * 8 + 8]);
+                        dst[k * 16 + 8..k * 16 + 16].copy_from_slice(&tb[k * 8..k * 8 + 8]);
+                    }
+                }
+            }
+        });
+        PairedActs { pairs, nb, d, q, n }
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
     }
 }
 
-/// Several matrices against the same activations in one pool dispatch
-/// (q/k/v, gate/up): one synchronisation instead of several.
 pub fn matmul_many(mats: &[&Packed], acts: &PairedActs, outs: &mut [&mut Vec<Vec<f32>>]) {
     let nt = acts.n;
-    const GROUPS: usize = 4; // 16 rows per work item
+    // token-major results: flat[t * rows + r]. A fresh buffer and a serial
+    // copy measured faster here than recycled buffers and a parallel copy
+    // (Whisper on the Pixel: 2× slower with those).
     let mut flat: Vec<Vec<f32>> = mats.iter().map(|m| vec![0f32; m.rows * nt]).collect();
     let ptrs: Vec<SyncPtr<f32>> = flat.iter_mut().map(|f| SyncPtr(f.as_mut_ptr())).collect();
+    run(mats, acts, &ptrs);
+    for ((f, out), m) in flat.into_iter().zip(outs.iter_mut()).zip(mats) {
+        out.resize(nt, vec![]);
+        for (t, y) in out.iter_mut().enumerate() {
+            y.clear();
+            y.extend_from_slice(&f[t * m.rows..(t + 1) * m.rows]);
+        }
+    }
+}
+
+/// One product written token-major into `out` (`acts.len()` × `m.rows`).
+pub fn matmul_into(m: &Packed, acts: &PairedActs, out: &mut [f32]) {
+    assert!(out.len() >= acts.n * m.rows);
+    run(&[m], acts, &[SyncPtr(out.as_mut_ptr())]);
+}
+
+fn run(mats: &[&Packed], acts: &PairedActs, ptrs: &[SyncPtr<f32>]) {
+    let nt = acts.n;
+    const GROUPS: usize = 4; // 16 rows per work item
+    // Token pairs per work item: an activation tile (≤ 32 pairs) stays in L2
+    // while every row group of the item reuses it. Many tokens against few
+    // rows (convolutions) would otherwise stream all activations once per row group.
+    const TILE: usize = 32;
+    let tiles = acts.pairs.div_ceil(TILE);
     let mut starts = vec![0usize];
     for m in mats {
-        starts.push(starts.last().unwrap() + (m.rows / 4).div_ceil(GROUPS));
+        starts.push(starts.last().unwrap() + (m.rows / 4).div_ceil(GROUPS) * tiles);
     }
     let total = *starts.last().unwrap();
     Pool::global().run(total, &|item| {
         let mi = starts.partition_point(|&s| s <= item) - 1;
         let m = mats[mi];
-        let g0 = (item - starts[mi]) * GROUPS;
+        let local = item - starts[mi];
+        let (chunk, tile) = (local / tiles, local % tiles);
+        let g0 = chunk * GROUPS;
         let g1 = (g0 + GROUPS).min(m.rows / 4);
+        let (p0, p1) = (tile * TILE, ((tile + 1) * TILE).min(acts.pairs));
         for g in g0..g1 {
-            // SAFETY: each item owns rows g*4..g*4+4 of its matrix.
-            unsafe { kernel(m, acts, g, ptrs[mi], nt) };
+            // SAFETY: each item owns rows g*4..g*4+4 × its token pairs.
+            unsafe { kernel(m, acts, g, ptrs[mi], nt, p0, p1) };
         }
     });
-    for ((f, out), m) in flat.into_iter().zip(outs.iter_mut()).zip(mats) {
-        out.resize(nt, vec![]);
-        for (t, y) in out.iter_mut().enumerate() {
-            y.resize(m.rows, 0.0);
-            for r in 0..m.rows {
-                y[r] = f[r * nt + t];
-            }
-        }
-    }
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn kernel(m: &Packed, a: &PairedActs, g: usize, out: SyncPtr<f32>, nt: usize) {
-    unsafe { neon::group(m, a, g, out, nt) }
+unsafe fn kernel(m: &Packed, a: &PairedActs, g: usize, out: SyncPtr<f32>, nt: usize, p0: usize, p1: usize) {
+    unsafe { neon::group(m, a, g, out, nt, p0, p1) }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-unsafe fn kernel(_: &Packed, _: &PairedActs, _: usize, _: SyncPtr<f32>, _: usize) {
+unsafe fn kernel(_: &Packed, _: &PairedActs, _: usize, _: SyncPtr<f32>, _: usize, _: usize, _: usize) {
     unreachable!("packed weights are only built on aarch64 with i8mm")
 }
 
@@ -172,17 +279,17 @@ mod neon {
 
     /// One group of 4 rows against every token pair, up to 4 token pairs
     /// (8 tokens) per pass so each unpacked weight block feeds 8 `smmla`s per row pair.
-    pub unsafe fn group(m: &Packed, a: &PairedActs, g: usize, out: SyncPtr<f32>, nt: usize) {
+    pub unsafe fn group(m: &Packed, a: &PairedActs, g: usize, out: SyncPtr<f32>, nt: usize, p0: usize, p1: usize) {
         unsafe {
-            let mut p = 0;
-            while p < a.pairs {
-                match a.pairs - p {
+            let mut p = p0;
+            while p < p1 {
+                match p1 - p {
                     1 => pass::<1>(m, a, g, out, nt, p),
                     2 => pass::<2>(m, a, g, out, nt, p),
                     3 => pass::<3>(m, a, g, out, nt, p),
                     _ => pass::<4>(m, a, g, out, nt, p),
                 }
-                p += (a.pairs - p).min(4);
+                p += (p1 - p).min(4);
             }
         }
     }
@@ -239,11 +346,12 @@ mod neon {
                     let mut lanes = [0f32; 4];
                     vst1q_f32(lanes.as_mut_ptr(), acc[rp][tp]);
                     let (ra, rb) = (g * 4 + rp * 2, g * 4 + rp * 2 + 1);
-                    *out.at(ra * nt + t0) = lanes[0];
-                    *out.at(rb * nt + t0) = lanes[2];
+                    let rows = m.rows;
+                    *out.at(t0 * rows + ra) = lanes[0];
+                    *out.at(t0 * rows + rb) = lanes[2];
                     if t0 + 1 < nt {
-                        *out.at(ra * nt + t0 + 1) = lanes[1];
-                        *out.at(rb * nt + t0 + 1) = lanes[3];
+                        *out.at((t0 + 1) * rows + ra) = lanes[1];
+                        *out.at((t0 + 1) * rows + rb) = lanes[3];
                     }
                 }
             }

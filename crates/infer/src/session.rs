@@ -107,7 +107,7 @@ impl<'a> Session<'a> {
         kv.sync_data()?;
         // tokens last: a crash leaves a valid (shorter) cache
         let mut t = Vec::with_capacity(16 + n * 4);
-        t.extend_from_slice(b"CKV1");
+        t.extend_from_slice(b"CKV2");
         t.extend_from_slice(&model_id.to_le_bytes());
         t.extend_from_slice(&(rs as u32).to_le_bytes());
         for id in &self.cached[..n] {
@@ -124,7 +124,7 @@ impl<'a> Session<'a> {
     pub fn restore(&mut self, dir: &Path, model_id: u64) -> Result<usize> {
         let Ok(t) = std::fs::read(dir.join("tokens.bin")) else { return Ok(0) };
         let rs = self.cache.record_size();
-        if t.len() < 16 || &t[..4] != b"CKV1" || u64::from_le_bytes(t[4..12].try_into()?) != model_id || u32::from_le_bytes(t[12..16].try_into()?) as usize != rs {
+        if t.len() < 16 || &t[..4] != b"CKV2" || u64::from_le_bytes(t[4..12].try_into()?) != model_id || u32::from_le_bytes(t[12..16].try_into()?) as usize != rs {
             return Ok(0);
         }
         let tokens: Vec<u32> = t[16..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
