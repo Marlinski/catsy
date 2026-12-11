@@ -210,6 +210,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "catsy-espeak"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "catsy-infer",
+]
+
+[[package]]
 name = "catsy-ffi"
 version = "0.1.0"
 dependencies = [
