@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Catsy</string>
+    <string name="a11y_description">Lets Catsy read the screen and tap, type and scroll for you when you ask it to use an app. Catsy never types passwords and asks before tapping send, pay or delete buttons.</string>
+    <string name="widget_description">Catsy, alive on your home screen.</string>
+    <color name="launcher_bg">#05050F</color>
+    <style name="Theme.Catsy" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/launcher_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+</resources>

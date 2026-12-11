@@ -1,0 +1,26 @@
+[package]
+name = "catsy-ffi"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+catsy-harness = { version = "0.1.0", path = "../harness" }
+catsy-phone = { version = "0.1.0", path = "../phone" }
+catsy-infer = { version = "0.1.0", path = "../infer" }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1.44"
+uniffi = { version = "0.33", features = ["cli"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"

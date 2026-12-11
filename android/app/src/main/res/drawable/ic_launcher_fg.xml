@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Three crossing light waves: the entity. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:strokeColor="#552DF7FF" android:strokeWidth="7" android:strokeLineCap="round" android:pathData="M28,56 C38,36 46,76 54,54 C62,32 70,74 80,52"/>
+    <path android:strokeColor="#FF2DF7FF" android:strokeWidth="2.4" android:strokeLineCap="round" android:pathData="M28,56 C38,36 46,76 54,54 C62,32 70,74 80,52"/>
+    <path android:strokeColor="#FF8B5CFF" android:strokeWidth="2" android:strokeLineCap="round" android:pathData="M28,52 C38,66 46,40 54,56 C62,70 70,42 80,58"/>
+    <path android:strokeColor="#FFFF3DCB" android:strokeWidth="1.4" android:strokeLineCap="round" android:pathData="M30,60 C40,48 48,64 56,50 C64,40 72,62 78,48"/>
+    <path android:fillColor="#FFE8FBFF" android:pathData="M54,51.5a2.5,2.5 0 1,0 0.01,0z"/>
+</vector>

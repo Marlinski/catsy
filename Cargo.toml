@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+
+# the inference engine is the hot path: optimise it for speed, not size
+[profile.release.package.catsy-infer]
+opt-level = 3
