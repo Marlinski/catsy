@@ -324,27 +324,7 @@ impl<'a> Model<'a> {
             tick(1, &mut tm);
             let kv = &cache.layers[layer.kv_src];
             let window = if layer.swa { c.window } else { usize::MAX };
-            // one task per (token, head): a single decoded token still uses every core
-            let nh = c.n_head;
-            let mut attn_flat = vec![0f32; nt * nh * hd];
-            let dst = SyncPtr(attn_flat.as_mut_ptr());
-            Pool::global().run(nt * nh, &|th| {
-                let (t, h) = (th / nh, th % nh);
-                let pos = pos0 + t;
-                let lo = if window == usize::MAX { 0 } else { (pos + 1).saturating_sub(window) };
-                let qh = &q[t][h * hd..(h + 1) * hd];
-                let mut scores: Vec<f32> = (lo..=pos).map(|j| dot(qh, kv.k(j))).collect(); // scale 1: q/k are normed
-                let max = scores.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-                let mut sum = 0f32;
-                scores.iter_mut().for_each(|s| *s = crate::math::exp(*s - max));
-                sum += scores.iter().sum::<f32>();
-                // SAFETY: item (t, h) owns out[t][h*hd .. (h+1)*hd].
-                let oh = unsafe { std::slice::from_raw_parts_mut(dst.at(th * hd), hd) };
-                for (j, s) in scores.iter().enumerate() {
-                    axpy(oh, s / sum, kv.v(lo + j));
-                }
-            });
-            let attn: Vec<Vec<f32>> = attn_flat.chunks(nh * hd).map(|c| c.to_vec()).collect();
+            let attn = attention(&q, kv, pos0, window, c.n_head, hd);
             tick(2, &mut tm);
             buf = mm(&[&layer.o], &refs(&attn)).pop().unwrap();
             par_each_mut(&mut x, |t, xt| {
@@ -514,4 +494,148 @@ fn rope(x: &mut [f32], pos: usize, base: f32, freqs: Option<&[f32]>) {
         x[i] = a * c - b * s;
         x[i + half] = a * s + b * c;
     }
+}
+
+/// Causal attention of `q` (nt tokens × n_head heads of `hd`) over the cache,
+/// flash-attention style. All query heads share the single KV head, so a work
+/// item takes up to [`ATT_TOKENS`] tokens × every head and reads each K/V row
+/// once for all of them, with an online softmax over blocks of [`ATT_BLOCK`]
+/// positions. With few tokens (decode) the positions are also split across
+/// items and the partial results merged, so every core helps.
+fn attention(q: &[Vec<f32>], kv: &LayerKv, pos0: usize, window: usize, nh: usize, hd: usize) -> Vec<Vec<f32>> {
+    const ATT_TOKENS: usize = 4;
+    const ATT_BLOCK: usize = 128;
+    const SPLIT: usize = 256;
+    let nt = q.len();
+    let lo_of = |t: usize| if window == usize::MAX { 0 } else { (pos0 + t + 1).saturating_sub(window) };
+    let groups = nt.div_ceil(ATT_TOKENS);
+    let split = groups < 2 * Pool::global().threads();
+    // (group, first position, end position)
+    let mut items: Vec<(usize, usize, usize)> = vec![];
+    let mut gstart = vec![];
+    for g in 0..groups {
+        gstart.push(items.len());
+        let (t0, t1) = (g * ATT_TOKENS, ((g + 1) * ATT_TOKENS).min(nt));
+        let (a, b) = (lo_of(t0), pos0 + t1);
+        if split {
+            let mut s = a;
+            while s < b {
+                let e = ((s / SPLIT + 1) * SPLIT).min(b);
+                items.push((g, s, e));
+                s = e;
+            }
+        } else {
+            items.push((g, a, b));
+        }
+    }
+    gstart.push(items.len());
+    let qn = ATT_TOKENS * nh;
+    let stride = hd + 2; // m, l, acc[hd]
+    let mut part = vec![0f32; items.len() * qn * stride];
+    let pp = SyncPtr(part.as_mut_ptr());
+    Pool::global().run(items.len(), &|it| {
+        let (g, a, b) = items[it];
+        let t0 = g * ATT_TOKENS;
+        let tn = ATT_TOKENS.min(nt - t0);
+        // SAFETY: item `it` owns its slice of `part`.
+        let p = unsafe { std::slice::from_raw_parts_mut(pp.at(it * qn * stride), qn * stride) };
+        for qi in 0..tn * nh {
+            p[qi * stride] = f32::NEG_INFINITY;
+        }
+        let mut sc = vec![0f32; qn * ATT_BLOCK];
+        let mut bs = a;
+        while bs < b {
+            let n = ATT_BLOCK.min(b - bs);
+            // scores (scale 1: q and k are normed), 4 queries × 4 positions per tile
+            let nq = tn * nh;
+            let qv = |qi: usize| &q[t0 + qi / nh][(qi % nh) * hd..(qi % nh + 1) * hd];
+            let mut qi = 0;
+            while qi < nq {
+                let qs: [&[f32]; 4] = std::array::from_fn(|i| qv((qi + i).min(nq - 1)));
+                let mut j = 0;
+                while j < n {
+                    let ks: [&[f32]; 4] = std::array::from_fn(|i| kv.k(bs + (j + i).min(n - 1)));
+                    let t = crate::math::dot4x4(qs, ks);
+                    for a in 0..4.min(nq - qi) {
+                        for c in 0..4.min(n - j) {
+                            sc[(qi + a) * ATT_BLOCK + j + c] = t[a][c];
+                        }
+                    }
+                    j += 4;
+                }
+                qi += 4;
+            }
+            for qi in 0..nq {
+                let t = t0 + qi / nh;
+                let (lo, hi) = (lo_of(t), pos0 + t);
+                for j in 0..n {
+                    if bs + j < lo || bs + j > hi {
+                        sc[qi * ATT_BLOCK + j] = f32::NEG_INFINITY;
+                    }
+                }
+            }
+            // online softmax
+            for qi in 0..tn * nh {
+                let row = &mut sc[qi * ATT_BLOCK..qi * ATT_BLOCK + n];
+                let bm = row.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+                let st = &mut p[qi * stride..(qi + 1) * stride];
+                if bm == f32::NEG_INFINITY {
+                    row.iter_mut().for_each(|x| *x = 0.0);
+                    continue;
+                }
+                let m_new = st[0].max(bm);
+                if st[0] != f32::NEG_INFINITY && st[0] != m_new {
+                    let r = crate::math::exp(st[0] - m_new);
+                    st[1] *= r;
+                    st[2..].iter_mut().for_each(|x| *x *= r);
+                }
+                let mut sum = 0f32;
+                for x in row.iter_mut() {
+                    *x = if *x == f32::NEG_INFINITY { 0.0 } else { crate::math::exp(*x - m_new) };
+                    sum += *x;
+                }
+                st[0] = m_new;
+                st[1] += sum;
+            }
+            // weighted values, 4 queries at a time: each V load feeds 4 accumulators
+            let vs: Vec<&[f32]> = (0..n).map(|j| kv.v(bs + j)).collect();
+            let mut qi = 0;
+            while qi < nq {
+                let m = 4.min(nq - qi);
+                let ws: [&[f32]; 4] = std::array::from_fn(|i| &sc[(qi + i.min(m - 1)) * ATT_BLOCK..(qi + i.min(m - 1)) * ATT_BLOCK + n]);
+                let (head, _) = p.split_at_mut((qi + m) * stride);
+                let mut accs: Vec<&mut [f32]> = head[qi * stride..].chunks_mut(stride).map(|c| &mut c[2..]).collect();
+                crate::math::weighted_sum4(&mut accs, ws, &vs);
+                qi += 4;
+            }
+            bs += n;
+        }
+    });
+    // merge the partial results of each group
+    let mut out: Vec<Vec<f32>> = vec![vec![0f32; nh * hd]; nt];
+    par_each_mut(&mut out, |t, o| {
+        let g = t / ATT_TOKENS;
+        let ti = t % ATT_TOKENS;
+        for h in 0..nh {
+            let qi = ti * nh + h;
+            let parts = gstart[g]..gstart[g + 1];
+            let m = parts.clone().map(|i| part[(i * qn + qi) * stride]).fold(f32::NEG_INFINITY, f32::max);
+            let oh = &mut o[h * hd..(h + 1) * hd];
+            let mut den = 0f32;
+            for i in parts {
+                let st = &part[(i * qn + qi) * stride..(i * qn + qi + 1) * stride];
+                if st[0] == f32::NEG_INFINITY {
+                    continue;
+                }
+                let r = crate::math::exp(st[0] - m);
+                den += r * st[1];
+                axpy(oh, r, &st[2..]);
+            }
+            if den > 0.0 {
+                let inv = 1.0 / den;
+                oh.iter_mut().for_each(|x| *x *= inv);
+            }
+        }
+    });
+    out
 }

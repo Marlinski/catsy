@@ -1,7 +1,7 @@
 # Catsy architecture
 
-Catsy is an always-on phone companion: a lazy, bubbly cat that can act on the whole
-phone. It has one continuous session (no conversation list), persistent state, and
+Catsy is an always-on AI that lives in the phone and can act on all of it, voice
+first. It has one continuous session (no conversation list), persistent state, and
 background agents.
 
 ```
@@ -80,7 +80,7 @@ How scripting will work is still to be decided.
 - `catsy.db`: `events` (the session log) and `kv` (timers, agents, permissions, triggers).
 - `memory.db`: FTS5 recall memory.
 - `files/persona.md`: the character. Editable.
-- `files/memory/core.md`: core memory, always in the prompt. The cat edits it itself.
+- `files/memory/core.md`: core memory, always in the prompt. Catsy edits it itself.
 - `files/companion.json`: vitals (energy, affection, attention, sulk).
 
 ## Crates
@@ -108,14 +108,14 @@ How scripting will work is still to be decided.
 ## Android app (`android/`)
 - `CatsyService`: foreground service that owns the core.
   - Pushes battery and screen events.
-  - Runs the tamagotchi loop: refreshes the widget, and sends a nudge notification
-    when the cat is bored or sulking (at most every 4 h, not at night).
+  - Runs the vitals loop: refreshes the widget, and sends a nudge notification
+    when Catsy is bored or sulking (at most every 4 h, not at night).
 - `host/AndroidHost`: every capability in `caps.rs`, implemented with intents,
   content providers and system services.
   - `host/A11y`: screen tree, tap, type, scroll, keys, screenshot, foreground app.
   - `host/NotifListener`: list, reply, dismiss, new-notification events, media sessions.
-  - All capabilities are always advertised. A missing permission becomes an error the
-    cat can explain, so granting it later needs no restart.
+  - All capabilities are always advertised. A missing permission becomes an error
+    Catsy can explain, so granting it later needs no restart.
 - On-device model: `crates/infer`, called from `crates/ffi` (no Kotlin LLM code).
   - One long-lived session. The Gemma 4 prompt is rendered so each turn extends the
     previous one byte for byte (fixed system turn, per-turn context inside the newest
@@ -126,14 +126,15 @@ How scripting will work is still to be decided.
 - `voice/Speaker`: sentence-streamed TTS.
   - Engine: sherpa-onnx with a Piper (French) or Kokoro voice pack, downloaded in
     settings; Android TTS otherwise.
-  - Publishes an RMS `level` that drives the mouth.
-- `voice/Listener`: on-device `SpeechRecognizer` when available; talking cuts Catsy off.
-- `cat/CatPainter`: the procedural cat, shared by the app, the widget and notifications.
-  - 18 emotions are numeric `Look` presets, blended over 350 ms.
-  - Live layer: breathing, blinks (sometimes doubled), tail swish, lip-sync, petting
-    that melts into a purr, and effects (hearts, zzz, thought dots, storm cloud).
-- `widget/CatWidget`: per-mood frame scripts rendered to bitmaps and played by a
-  `ViewFlipper`. This animates without running code: blink, snore, wave, pout.
+  - Synthesis and playback overlap; the first clause is spoken as soon as it is ready.
+  - Publishes an RMS `level` that drives the entity.
+- `voice/Listener`: push-to-talk on the orb. Voice activity detection cuts the audio
+  into segments that Whisper (sherpa-onnx) transcribes while you are still talking.
+- `entity/`: the entity, a living field of light (AGSL shader of domain-warped waves).
+  Each emotion is a set of physical parameters of the field, blended continuously.
+- `ui/`: home (orb, live transcript), conversation history panel, settings.
+- `widget/CatWidget`: home-screen entity. Each mood is rendered into a few frames of
+  the wave field, cycled by a `ViewFlipper` (no per-frame code).
 
 Build: `scripts/build-android.sh` (NDK cross-compile and Kotlin bindings), then
 `cd android && ./gradlew assembleDebug`.

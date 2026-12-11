@@ -73,8 +73,82 @@ pub fn par_each_mut<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) 
     Pool::global().run(items.len(), &|i| f(i, unsafe { &mut *p.at(i) }));
 }
 
+/// 4×4 dot products: `out[a][c] = qs[a] · ks[c]` (all the same length).
+/// 16 independent accumulators keep both FMA pipes busy.
+pub fn dot4x4(qs: [&[f32]; 4], ks: [&[f32]; 4]) -> [[f32; 4]; 4] {
+    let d = qs[0].len();
+    #[cfg(target_arch = "aarch64")]
+    if d % 4 == 0 {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is baseline on aarch64; every slice has `d` elements.
+        unsafe {
+            let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+            let mut i = 0;
+            while i < d {
+                let q: [float32x4_t; 4] = std::array::from_fn(|a| vld1q_f32(qs[a].as_ptr().add(i)));
+                let k: [float32x4_t; 4] = std::array::from_fn(|c| vld1q_f32(ks[c].as_ptr().add(i)));
+                for a in 0..4 {
+                    for c in 0..4 {
+                        acc[a][c] = vfmaq_f32(acc[a][c], q[a], k[c]);
+                    }
+                }
+                i += 4;
+            }
+            return std::array::from_fn(|a| std::array::from_fn(|c| vaddvq_f32(acc[a][c])));
+        }
+    }
+    std::array::from_fn(|a| std::array::from_fn(|c| dot(qs[a], ks[c])))
+}
+
+/// `accs[a] += Σ_j ws[a][j] · vs[j]` for up to 4 accumulators (extra weight
+/// rows are ignored). Output dims go 16 at a time so each loaded V vector
+/// feeds one FMA per accumulator, all in registers.
+pub fn weighted_sum4(accs: &mut [&mut [f32]], ws: [&[f32]; 4], vs: &[&[f32]]) {
+    let m = accs.len();
+    let d = accs.first().map(|a| a.len()).unwrap_or(0);
+    #[cfg(target_arch = "aarch64")]
+    if d % 16 == 0 && m == 4 {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is baseline; accs and vs rows have `d` elements, ws rows `vs.len()`.
+        unsafe {
+            let mut o = 0;
+            while o < d {
+                let mut acc: [[float32x4_t; 4]; 4] = std::array::from_fn(|a| std::array::from_fn(|k| vld1q_f32(accs[a].as_ptr().add(o + 4 * k))));
+                for (j, v) in vs.iter().enumerate() {
+                    let vv: [float32x4_t; 4] = std::array::from_fn(|k| vld1q_f32(v.as_ptr().add(o + 4 * k)));
+                    for a in 0..4 {
+                        let w = *ws[a].get_unchecked(j);
+                        if w == 0.0 {
+                            continue;
+                        }
+                        for k in 0..4 {
+                            acc[a][k] = vfmaq_n_f32(acc[a][k], vv[k], w);
+                        }
+                    }
+                }
+                for a in 0..4 {
+                    for k in 0..4 {
+                        vst1q_f32(accs[a].as_mut_ptr().add(o + 4 * k), acc[a][k]);
+                    }
+                }
+                o += 16;
+            }
+            return;
+        }
+    }
+    for (a, acc) in accs.iter_mut().enumerate() {
+        for (j, v) in vs.iter().enumerate() {
+            let w = ws[a][j];
+            if w != 0.0 {
+                axpy(acc, w, v);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
     fn exp_and_gelu_are_accurate() {
         for i in -800..=800 {
@@ -83,6 +157,36 @@ mod tests {
             assert!((a - b).abs() <= b * 3e-7 + 1e-37, "exp({x}) = {a} vs {b}");
             let g = 0.5 * x * (1.0 + (0.797_884_6f32 * (x + 0.044_715 * x * x * x)).tanh());
             assert!((super::gelu(x) - g).abs() <= 1e-5 * (1.0 + g.abs()), "gelu({x})");
+        }
+    }
+
+    #[test]
+    fn tiles_match_plain_loops() {
+        let mk = |seed: usize, n: usize| (0..n).map(|i| (((i * 7 + seed * 13) % 23) as f32 - 11.0) / 7.0).collect::<Vec<f32>>();
+        let qs: Vec<Vec<f32>> = (0..4).map(|s| mk(s, 64)).collect();
+        let ks: Vec<Vec<f32>> = (4..8).map(|s| mk(s, 64)).collect();
+        let t = dot4x4(std::array::from_fn(|a| qs[a].as_slice()), std::array::from_fn(|c| ks[c].as_slice()));
+        for a in 0..4 {
+            for c in 0..4 {
+                assert!((t[a][c] - dot(&qs[a], &ks[c])).abs() < 1e-3);
+            }
+        }
+        let vs: Vec<Vec<f32>> = (0..5).map(|s| mk(s + 9, 32)).collect();
+        let ws: Vec<Vec<f32>> = (0..4).map(|s| mk(s + 20, 5)).collect();
+        let mut got: Vec<Vec<f32>> = (0..4).map(|s| mk(s + 30, 32)).collect();
+        let mut want = got.clone();
+        for a in 0..4 {
+            for j in 0..5 {
+                axpy(&mut want[a], ws[a][j], &vs[j]);
+            }
+        }
+        let vr: Vec<&[f32]> = vs.iter().map(|v| v.as_slice()).collect();
+        let mut accs: Vec<&mut [f32]> = got.iter_mut().map(|v| v.as_mut_slice()).collect();
+        weighted_sum4(&mut accs, std::array::from_fn(|a| ws[a].as_slice()), &vr);
+        for a in 0..4 {
+            for o in 0..32 {
+                assert!((got[a][o] - want[a][o]).abs() < 1e-3);
+            }
         }
     }
 }

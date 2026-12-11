@@ -1,6 +1,6 @@
-# Catsy 🐱
+# Catsy
 
-An always-on phone companion: a lazy, bubbly, affectionate cat that can actually use your phone. It has one continuous session, persistent state, background helpers, voice, a home-screen widget, and it sulks if you ignore it.
+An always-on AI that lives in your phone and runs it for you. It is voice-first: hold the orb, speak, and it answers and acts on the phone (apps, messages, notifications, alarms, settings, the screen itself). It runs Gemma 4 locally on its own Rust inference engine, so nothing has to leave the device. It has one continuous session, persistent memory, background agents, and a mood of its own, shown as a living field of light.
 
 | Path | What |
 |---|---|
@@ -9,7 +9,7 @@ An always-on phone companion: a lazy, bubbly, affectionate cat that can actually
 | `crates/infer` | Catsy's own inference engine for Gemma 4 (GGUF, Q4_0/Q8_0): NEON/i8mm kernels, pinned spinning thread pool, KV cache reused across turns and saved to disk |
 | `crates/ffi` | UniFFI bindings for the Android app |
 | `crates/cli` | `catsy`, a terminal companion. `catsy --adb` drives a USB-connected phone |
-| `android/` | Kotlin/Compose app: service, host implementation, on-device Gemma through `crates/infer`, sherpa-onnx voice, animated cat, widget |
+| `android/` | Kotlin/Compose app: service, host implementation, on-device Gemma through `crates/infer`, sherpa-onnx voice (Whisper STT, Kokoro/Piper TTS), push-to-talk orb, conversation history, light-field entity, widget |
 | `docs/ARCHITECTURE.md` | How it fits together |
 
 ## Try it

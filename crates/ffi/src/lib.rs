@@ -171,6 +171,8 @@ struct NativeLocal {
     engine: Arc<std::sync::Mutex<catsy_infer::session::Engine>>,
     state_dir: std::path::PathBuf,
     model_id: u64,
+    /// Previous prompt, to report where a new one stops matching (cache misses).
+    last_prompt: Arc<std::sync::Mutex<String>>,
 }
 
 impl NativeLocal {
@@ -182,7 +184,7 @@ impl NativeLocal {
         let state_dir = std::path::Path::new(data_dir).join("kv");
         let restored = engine.session().restore(&state_dir, model_id).unwrap_or(0);
         log_info(&format!("native model loaded in {} ms, {restored} cached tokens restored", t.elapsed().as_millis()));
-        Ok(NativeLocal { engine: Arc::new(std::sync::Mutex::new(engine)), state_dir, model_id })
+        Ok(NativeLocal { engine: Arc::new(std::sync::Mutex::new(engine)), state_dir, model_id, last_prompt: Default::default() })
     }
 }
 
@@ -197,6 +199,15 @@ impl TextGenerator for NativeLocal {
     async fn generate(&self, prompt: String, stop: Vec<String>, max_tokens: u32, deltas: mpsc::UnboundedSender<String>) -> anyhow::Result<String> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let _guard = CancelOnDrop(cancelled.clone());
+        {
+            let mut last = self.last_prompt.lock().unwrap();
+            let common = last.char_indices().zip(prompt.chars()).take_while(|((_, a), b)| a == b).count();
+            if !last.is_empty() && common < last.chars().count() {
+                let around = |s: &str| s.chars().skip(common.saturating_sub(40)).take(100).collect::<String>().replace('\n', "⏎");
+                log_info(&format!("prompt diverges at char {common}/{}:\n  was: {}\n  now: {}", prompt.chars().count(), around(&last), around(&prompt)));
+            }
+            *last = prompt.clone();
+        }
         let (engine, dir, id) = (self.engine.clone(), self.state_dir.clone(), self.model_id);
         tokio::task::spawn_blocking(move || {
             let mut e = engine.lock().map_err(|_| anyhow::anyhow!("engine poisoned"))?;
@@ -276,9 +287,10 @@ impl Catsy {
             Some(p) => Some(NativeLocal::open(p, &config.data_dir)?),
             None => None,
         };
+        let memo_file = std::path::Path::new(&config.data_dir).join("kv").join("prompt-memo.json");
         let llm = match (native, local, online) {
-            (Some(n), _, Some(o)) => LlmPlugin::new(TextToolsLlm::new(n, ChatTemplate::Gemma4)).with(o),
-            (Some(n), _, None) => LlmPlugin::new(TextToolsLlm::new(n, ChatTemplate::Gemma4)),
+            (Some(n), _, Some(o)) => LlmPlugin::new(TextToolsLlm::new(n, ChatTemplate::Gemma4).with_memo_file(memo_file)).with(o),
+            (Some(n), _, None) => LlmPlugin::new(TextToolsLlm::new(n, ChatTemplate::Gemma4).with_memo_file(memo_file)),
             (None, Some(l), Some(o)) => LlmPlugin::new(TextToolsLlm::new(LocalAdapter(l), template)).with(o),
             (None, Some(l), None) => LlmPlugin::new(TextToolsLlm::new(LocalAdapter(l), template)),
             (None, None, Some(o)) => LlmPlugin::new(o),

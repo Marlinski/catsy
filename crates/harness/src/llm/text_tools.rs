@@ -41,12 +41,42 @@ pub struct TextToolsLlm<G> {
     pub template: ChatTemplate,
     pub max_tokens: u32,
     memo: Memo,
+    memo_file: Option<std::path::PathBuf>,
 }
 
 impl<G: TextGenerator> TextToolsLlm<G> {
     pub fn new(generator: G, template: ChatTemplate) -> Self {
-        Self { generator, template, max_tokens: 1024, memo: Memo::default() }
+        Self { generator, template, max_tokens: 1024, memo: Memo::default(), memo_file: None }
     }
+
+    /// Keep the [`Memo`] in `path` so prompts still match a persisted KV cache
+    /// after a restart.
+    pub fn with_memo_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        let path = path.into();
+        if let Some(m) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<MemoData>(&b).ok()) {
+            *self.memo.contexts.lock().unwrap() = m.contexts;
+            *self.memo.raw.lock().unwrap() = m.raw;
+        }
+        self.memo_file = Some(path);
+        self
+    }
+
+    fn save_memo(&self) {
+        let Some(path) = &self.memo_file else { return };
+        let data = MemoData { contexts: self.memo.contexts.lock().unwrap().clone(), raw: self.memo.raw.lock().unwrap().clone() };
+        if let Ok(b) = serde_json::to_vec(&data) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, b).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MemoData {
+    contexts: std::collections::HashMap<String, String>,
+    raw: std::collections::HashMap<String, String>,
 }
 
 /// Keeps re-rendered history byte-identical to what the model actually saw,
@@ -62,9 +92,14 @@ pub struct Memo {
 
 impl Memo {
     fn bound<V>(m: &mut std::collections::HashMap<String, V>) {
-        if m.len() > 512 {
-            m.clear(); // rare; costs one partial recompute
+        if m.len() > 4096 {
+            m.clear(); // safety net only: `retain` keeps it to what the prompt uses
         }
+    }
+    /// Drop entries the current prompt no longer uses (old history).
+    fn retain(&self, users: &std::collections::HashSet<String>, assistants: &std::collections::HashSet<String>) {
+        self.contexts.lock().unwrap().retain(|k, _| users.contains(k));
+        self.raw.lock().unwrap().retain(|k, _| assistants.contains(k));
     }
     pub fn context_for(&self, turn: &str) -> Option<String> {
         self.contexts.lock().unwrap().get(turn).cloned()
@@ -183,6 +218,9 @@ pub fn render_prompt_with(req: &ModelRequest, template: ChatTemplate, memo: &Mem
     }
     if cached {
         let last_user = turns.iter().rposition(|(r, _)| *r == Role::User);
+        let users: std::collections::HashSet<String> = turns.iter().filter(|(r, _)| *r == Role::User).map(|(_, t)| t.clone()).collect();
+        let assistants: std::collections::HashSet<String> = turns.iter().filter(|(r, _)| *r == Role::Assistant).map(|(_, t)| t.trim().to_string()).collect();
+        memo.retain(&users, &assistants);
         for (i, (r, t)) in turns.iter_mut().enumerate() {
             match r {
                 Role::User if Some(i) == last_user => {
@@ -380,6 +418,7 @@ impl<G: TextGenerator> LlmProvider for TextToolsLlm<G> {
         // remember what the model really wrote, keyed by how the core will re-render it
         let rendered = render_message(&crate::llm::Message { role: Role::Assistant, content: turn.text.clone(), tool_calls: turn.tool_calls.clone(), tool_call_id: None, images: vec![] }).1;
         self.memo.set_raw(rendered.trim(), raw.trim());
+        self.save_memo();
         Ok(turn)
     }
 }

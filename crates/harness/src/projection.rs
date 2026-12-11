@@ -116,16 +116,43 @@ pub fn project_events(agent: &str, events: &[Event], max_chars: usize) -> Vec<Me
         merged.push((m, imgs));
     }
 
-    // 4. window by character budget, starting on a user message
-    let mut total = 0;
-    let mut start = merged.len();
-    for (idx, (m, _)) in merged.iter().enumerate().rev() {
-        let size = m.content.len() + m.tool_calls.iter().map(|c| c.arguments.to_string().len() + c.name.len()).sum::<usize>();
-        if total + size > max_chars && start < merged.len() {
-            break;
+    // 4. window by character budget, starting on a user message.
+    // The cut only moves in steps of half the budget, so the kept history
+    // stays the same from one turn to the next (a local model then reuses its
+    // cache instead of recomputing all of it every time one message drops).
+    let size = |m: &Message| m.content.len() + m.tool_calls.iter().map(|c| c.arguments.to_string().len() + c.name.len()).sum::<usize>();
+    let sizes: Vec<usize> = merged.iter().map(|(m, _)| size(m)).collect();
+    let total: usize = sizes.iter().sum();
+    let mut start = 0;
+    if total > max_chars {
+        let step = (max_chars / 2).max(1);
+        let mut found = None;
+        let (mut idx, mut before) = (0, 0); // `before`: chars before message idx
+        for k in 1.. {
+            while idx < sizes.len() && before < k * step {
+                before += sizes[idx];
+                idx += 1;
+            }
+            if idx >= sizes.len() {
+                break;
+            }
+            if total - before <= max_chars {
+                found = Some(idx);
+                break;
+            }
         }
-        total += size;
-        start = idx;
+        start = found.unwrap_or_else(|| {
+            // one huge recent message: keep what fits, at least the last one
+            let (mut t, mut st) = (0, merged.len());
+            for (i, s) in sizes.iter().enumerate().rev() {
+                if t + s > max_chars && st < merged.len() {
+                    break;
+                }
+                t += s;
+                st = i;
+            }
+            st
+        });
     }
     while start < merged.len() && merged[start].0.role != Role::User {
         start += 1;
@@ -164,6 +191,24 @@ mod tests {
 
     fn ev(agent: &str, kind: EventKind) -> Event {
         Event::new(Some(agent), kind)
+    }
+
+    #[test]
+    fn history_window_moves_in_steps() {
+        let mut events = vec![];
+        let mut starts = vec![];
+        for i in 0..60 {
+            events.push(ev("main", EventKind::UserMessage { text: format!("question {i} {}", "x".repeat(80)) }));
+            events.push(ev("main", EventKind::AssistantMessage { text: format!("answer {i} {}", "y".repeat(80)), tool_calls: vec![] }));
+            let w = project_events("main", &events, 2000);
+            let total: usize = w.iter().map(|m| m.content.len()).sum();
+            assert!(total <= 2000, "{total}");
+            assert_eq!(w[0].role, Role::User);
+            starts.push(w[0].content.clone());
+        }
+        let changes = starts.windows(2).filter(|p| p[0] != p[1]).count();
+        assert!(changes <= 60 * 2 * 95 / 1000 + 1, "window moved {changes} times");
+        assert!(changes >= 2);
     }
 
     #[test]
