@@ -187,6 +187,24 @@ pub fn render_prompt(req: &ModelRequest, template: ChatTemplate) -> String {
     render_prompt_with(req, template, &Memo::default())
 }
 
+/// FNV-1a: a hash that stays the same across builds (memo keys are saved to disk).
+#[derive(Clone, Copy)]
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv {
+    fn add(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ *b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
 /// The per-turn context block, prepended to a user turn.
 fn with_context(ctx: &str, text: &str) -> String {
     if ctx.is_empty() { text.to_string() } else { format!("<context>\n{ctx}\n</context>\n{text}") }
@@ -218,17 +236,29 @@ pub fn render_prompt_with(req: &ModelRequest, template: ChatTemplate, memo: &Mem
     }
     if cached {
         let last_user = turns.iter().rposition(|(r, _)| *r == Role::User);
-        let users: std::collections::HashSet<String> = turns.iter().filter(|(r, _)| *r == Role::User).map(|(_, t)| t.clone()).collect();
+        // a user turn's context is keyed by the whole conversation up to it,
+        // so a repeated question doesn't take the context of an older one
+        let mut h = Fnv::default();
+        let keys: Vec<String> = turns
+            .iter()
+            .map(|(r, t)| {
+                h.add(&[*r as u8]);
+                h.add(t.as_bytes());
+                h.add(&[0]);
+                format!("{:016x}", h.0)
+            })
+            .collect();
+        let users: std::collections::HashSet<String> = turns.iter().zip(&keys).filter(|((r, _), _)| *r == Role::User).map(|(_, k)| k.clone()).collect();
         let assistants: std::collections::HashSet<String> = turns.iter().filter(|(r, _)| *r == Role::Assistant).map(|(_, t)| t.trim().to_string()).collect();
         memo.retain(&users, &assistants);
         for (i, (r, t)) in turns.iter_mut().enumerate() {
             match r {
                 Role::User if Some(i) == last_user => {
-                    memo.set_context(t, &req.context);
+                    memo.set_context(&keys[i], &req.context);
                     *t = with_context(&req.context, t);
                 }
                 Role::User => {
-                    if let Some(c) = memo.context_for(t) {
+                    if let Some(c) = memo.context_for(&keys[i]) {
                         *t = with_context(&c, t);
                     }
                 }
@@ -518,6 +548,15 @@ mod tests {
         assert!(p2.starts_with(&expected_prefix), "\n{p1}\n---\n{p2}");
         assert!(p2.ends_with("<context>\ntime 09:01\n</context>\n<tool_result>\nok\n</tool_result><turn|>\n<|turn>model\n"));
         assert!(!p2.contains("<|turn>system\n<context>"), "system turn stays fixed");
+
+        // asking the same thing again must not change the older turn
+        r.messages.push(Message::assistant("c'est fait", vec![]));
+        r.messages.push(Message::user("salut"));
+        r.context = "time 09:02".into();
+        let p3 = render_prompt_with(&r, ChatTemplate::Gemma4, &memo);
+        let old = p2.trim_end_matches("<|turn>model\n");
+        assert!(p3.starts_with(old), "\n{p2}\n---\n{p3}");
+        assert!(p3.contains("time 09:00\n</context>\nsalut") && p3.contains("time 09:02\n</context>\nsalut"));
     }
 
     #[test]

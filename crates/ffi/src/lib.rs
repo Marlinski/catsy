@@ -207,6 +207,11 @@ impl TextGenerator for NativeLocal {
                 log_info(&format!("prompt diverges at char {common}/{}:\n  was: {}\n  now: {}", prompt.chars().count(), around(&last), around(&prompt)));
             }
             *last = prompt.clone();
+            // debugging cache misses: `touch <data>/kv/debug` keeps every prompt
+            if self.state_dir.join("debug").exists() {
+                let n = std::fs::read_dir(&self.state_dir).map(|d| d.count()).unwrap_or(0);
+                let _ = std::fs::write(self.state_dir.join(format!("prompt-{n:04}.txt")), &prompt);
+            }
         }
         let (engine, dir, id) = (self.engine.clone(), self.state_dir.clone(), self.model_id);
         tokio::task::spawn_blocking(move || {
