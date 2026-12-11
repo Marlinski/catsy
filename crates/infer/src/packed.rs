@@ -170,71 +170,82 @@ mod neon {
         acc
     }
 
-    /// One group of 4 rows against every token pair, 2 token pairs at a time.
+    /// One group of 4 rows against every token pair, up to 4 token pairs
+    /// (8 tokens) per pass so each unpacked weight block feeds 8 `smmla`s per row pair.
     pub unsafe fn group(m: &Packed, a: &PairedActs, g: usize, out: SyncPtr<f32>, nt: usize) {
+        unsafe {
+            let mut p = 0;
+            while p < a.pairs {
+                match a.pairs - p {
+                    1 => pass::<1>(m, a, g, out, nt, p),
+                    2 => pass::<2>(m, a, g, out, nt, p),
+                    3 => pass::<3>(m, a, g, out, nt, p),
+                    _ => pass::<4>(m, a, g, out, nt, p),
+                }
+                p += (a.pairs - p).min(4);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pass<const N: usize>(m: &Packed, a: &PairedActs, g: usize, out: SyncPtr<f32>, nt: usize, p: usize) {
         unsafe {
             let nb = a.nb;
             let q4 = m.dtype == DType::Q4_0;
             let per_pair = if q4 { 32 } else { 64 };
             let m4 = vdupq_n_u8(0x0f);
             let s8 = vdupq_n_s8(8);
-            let mut p = 0;
-            while p < a.pairs {
-                let pn = (a.pairs - p).min(2);
-                // acc[row pair][token pair]: lanes (r0t0, r0t1, r1t0, r1t1)
-                let mut acc = [[vdupq_n_f32(0.0); 2]; 2];
-                for b in 0..nb {
-                    let wbase = m.qs.as_ptr().add((g * nb + b) * 2 * per_pair);
-                    let sr = vld1q_f32(m.scales.as_ptr().add((g * nb + b) * 4)); // r0 r1 r2 r3
-                    // weights → four 8-wide k-chunks per row pair, in element order 0..32
-                    let mut w = [[vdupq_n_s8(0); 4]; 2];
-                    for rp in 0..2 {
-                        let wp = wbase.add(rp * per_pair);
-                        if q4 {
-                            let v0 = vld1q_u8(wp); // r0 b0..8 | r1 b0..8
-                            let v1 = vld1q_u8(wp.add(16)); // r0 b8..16 | r1 b8..16
-                            w[rp][0] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4)), s8); // e0..8
-                            w[rp][1] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, m4)), s8); // e8..16
-                            w[rp][2] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8); // e16..24
-                            w[rp][3] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)), s8); // e24..32
-                        } else {
-                            for k in 0..4 {
-                                w[rp][k] = vld1q_s8(wp.add(k * 16) as *const i8);
-                            }
-                        }
-                    }
-                    for tp in 0..pn {
-                        let pi = p + tp;
-                        let xp = a.q.as_ptr().add((pi * nb + b) * 64);
-                        let x = [vld1q_s8(xp), vld1q_s8(xp.add(16)), vld1q_s8(xp.add(32)), vld1q_s8(xp.add(48))];
-                        let dt = vld1q_f32(a.d.as_ptr().add((pi * nb + b) * 4)); // t0 t1 t0 t1
-                        for rp in 0..2 {
-                            let mut i = vdupq_n_s32(0);
-                            for k in 0..4 {
-                                i = smmla(i, w[rp][k], x[k]);
-                            }
-                            // row scales as (r0 r0 r1 r1) for this pair
-                            let r = vget_low_f32(if rp == 0 { sr } else { vextq_f32(sr, sr, 2) });
-                            let dr = vcombine_f32(vdup_lane_f32(r, 0), vdup_lane_f32(r, 1));
-                            acc[rp][tp] = vfmaq_f32(acc[rp][tp], vcvtq_f32_s32(i), vmulq_f32(dr, dt));
+            // acc[row pair][token pair]: lanes (r0t0, r0t1, r1t0, r1t1)
+            let mut acc = [[vdupq_n_f32(0.0); N]; 2];
+            for b in 0..nb {
+                let wbase = m.qs.as_ptr().add((g * nb + b) * 2 * per_pair);
+                let sr = vld1q_f32(m.scales.as_ptr().add((g * nb + b) * 4)); // r0 r1 r2 r3
+                // row scales as (ra ra rb rb) for each row pair
+                let dr = [vzip1q_f32(sr, sr), vzip2q_f32(sr, sr)];
+                let mut w = [[vdupq_n_s8(0); 4]; 2];
+                for rp in 0..2 {
+                    let wp = wbase.add(rp * per_pair);
+                    if q4 {
+                        let v0 = vld1q_u8(wp); // r0 b0..8 | r1 b0..8
+                        let v1 = vld1q_u8(wp.add(16)); // r0 b8..16 | r1 b8..16
+                        w[rp][0] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4)), s8); // e0..8
+                        w[rp][1] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, m4)), s8); // e8..16
+                        w[rp][2] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8); // e16..24
+                        w[rp][3] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)), s8); // e24..32
+                    } else {
+                        for k in 0..4 {
+                            w[rp][k] = vld1q_s8(wp.add(k * 16) as *const i8);
                         }
                     }
                 }
-                for tp in 0..pn {
-                    let t0 = (p + tp) * 2;
-                    for rp in 0..2 {
-                        let mut lanes = [0f32; 4];
-                        vst1q_f32(lanes.as_mut_ptr(), acc[rp][tp]);
-                        let (ra, rb) = (g * 4 + rp * 2, g * 4 + rp * 2 + 1);
-                        *out.at(ra * nt + t0) = lanes[0];
-                        *out.at(rb * nt + t0) = lanes[2];
-                        if t0 + 1 < nt {
-                            *out.at(ra * nt + t0 + 1) = lanes[1];
-                            *out.at(rb * nt + t0 + 1) = lanes[3];
-                        }
+                for tp in 0..N {
+                    let pi = p + tp;
+                    let xp = a.q.as_ptr().add((pi * nb + b) * 64);
+                    let x = [vld1q_s8(xp), vld1q_s8(xp.add(16)), vld1q_s8(xp.add(32)), vld1q_s8(xp.add(48))];
+                    let dt = vld1q_f32(a.d.as_ptr().add((pi * nb + b) * 4)); // t0 t1 t0 t1
+                    let mut i0 = smmla(vdupq_n_s32(0), w[0][0], x[0]);
+                    let mut i1 = smmla(vdupq_n_s32(0), w[1][0], x[0]);
+                    for k in 1..4 {
+                        i0 = smmla(i0, w[0][k], x[k]);
+                        i1 = smmla(i1, w[1][k], x[k]);
+                    }
+                    acc[0][tp] = vfmaq_f32(acc[0][tp], vcvtq_f32_s32(i0), vmulq_f32(dr[0], dt));
+                    acc[1][tp] = vfmaq_f32(acc[1][tp], vcvtq_f32_s32(i1), vmulq_f32(dr[1], dt));
+                }
+            }
+            for tp in 0..N {
+                let t0 = (p + tp) * 2;
+                for rp in 0..2 {
+                    let mut lanes = [0f32; 4];
+                    vst1q_f32(lanes.as_mut_ptr(), acc[rp][tp]);
+                    let (ra, rb) = (g * 4 + rp * 2, g * 4 + rp * 2 + 1);
+                    *out.at(ra * nt + t0) = lanes[0];
+                    *out.at(rb * nt + t0) = lanes[2];
+                    if t0 + 1 < nt {
+                        *out.at(ra * nt + t0 + 1) = lanes[1];
+                        *out.at(rb * nt + t0 + 1) = lanes[3];
                     }
                 }
-                p += pn;
             }
         }
     }
