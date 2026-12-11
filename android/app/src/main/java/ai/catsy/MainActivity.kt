@@ -49,6 +49,11 @@ class MainActivity : ComponentActivity() {
     /** Dev only: `adb shell am start -n ai.catsy/.MainActivity --es say "…"`. Ignored in release builds so other apps can't inject commands. */
     private fun handleDebugSay(i: android.content.Intent?) {
         if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) return
+        i?.getStringExtra("bench")?.let { label ->
+            i.removeExtra("bench")
+            Thread { runCatching { ai.catsy.voice.VoiceBench.run(applicationContext, label) }.onFailure { android.util.Log.e("catsy-bench", "failed", it) } }.start()
+            return
+        }
         val text = i?.getStringExtra("say") ?: return
         i.removeExtra("say")
         Thread {

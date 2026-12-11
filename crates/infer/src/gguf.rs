@@ -213,3 +213,105 @@ impl Gguf {
         Ok(self.get(key)?.as_f64().with_context(|| format!("{key} is not a number"))? as f32)
     }
 }
+
+/// Values the [`Writer`] can store.
+pub enum WValue {
+    U32(u32),
+    F32(f32),
+    Str(String),
+    U32s(Vec<u32>),
+    Strs(Vec<String>),
+}
+
+/// Minimal GGUF v3 writer (what our converters need).
+#[derive(Default)]
+pub struct Writer {
+    meta: Vec<(String, WValue)>,
+    tensors: Vec<(String, Vec<usize>, u32, Vec<u8>)>,
+}
+
+impl Writer {
+    pub fn meta(&mut self, key: &str, v: WValue) {
+        self.meta.push((key.to_string(), v));
+    }
+
+    /// `dims` in GGUF order (fastest first: [cols, rows]).
+    pub fn tensor(&mut self, name: &str, dims: Vec<usize>, dtype: DType, data: Vec<u8>) {
+        let id = match dtype {
+            DType::F32 => 0,
+            DType::F16 => 1,
+            DType::Q4_0 => 2,
+            DType::Q8_0 => 8,
+            DType::BF16 => 30,
+        };
+        self.tensors.push((name.to_string(), dims, id, data));
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        const ALIGN: usize = 32;
+        let mut h: Vec<u8> = vec![];
+        let s = |h: &mut Vec<u8>, x: &str| {
+            h.extend_from_slice(&(x.len() as u64).to_le_bytes());
+            h.extend_from_slice(x.as_bytes());
+        };
+        h.extend_from_slice(b"GGUF");
+        h.extend_from_slice(&3u32.to_le_bytes());
+        h.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        h.extend_from_slice(&(self.meta.len() as u64).to_le_bytes());
+        for (k, v) in &self.meta {
+            s(&mut h, k);
+            match v {
+                WValue::U32(x) => {
+                    h.extend_from_slice(&4u32.to_le_bytes());
+                    h.extend_from_slice(&x.to_le_bytes());
+                }
+                WValue::F32(x) => {
+                    h.extend_from_slice(&6u32.to_le_bytes());
+                    h.extend_from_slice(&x.to_le_bytes());
+                }
+                WValue::Str(x) => {
+                    h.extend_from_slice(&8u32.to_le_bytes());
+                    s(&mut h, x);
+                }
+                WValue::U32s(xs) => {
+                    h.extend_from_slice(&9u32.to_le_bytes());
+                    h.extend_from_slice(&4u32.to_le_bytes());
+                    h.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                    for x in xs {
+                        h.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WValue::Strs(xs) => {
+                    h.extend_from_slice(&9u32.to_le_bytes());
+                    h.extend_from_slice(&8u32.to_le_bytes());
+                    h.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                    for x in xs {
+                        s(&mut h, x);
+                    }
+                }
+            }
+        }
+        let mut off = 0usize;
+        for (name, dims, id, data) in &self.tensors {
+            s(&mut h, name);
+            h.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                h.extend_from_slice(&(*d as u64).to_le_bytes());
+            }
+            h.extend_from_slice(&id.to_le_bytes());
+            h.extend_from_slice(&(off as u64).to_le_bytes());
+            off = (off + data.len()).div_ceil(ALIGN) * ALIGN;
+        }
+        h.resize(h.len().div_ceil(ALIGN) * ALIGN, 0);
+        let mut f = std::io::BufWriter::new(File::create(path)?);
+        f.write_all(&h)?;
+        for (_, _, _, data) in &self.tensors {
+            f.write_all(data)?;
+            let pad = data.len().div_ceil(ALIGN) * ALIGN - data.len();
+            f.write_all(&vec![0u8; pad])?;
+        }
+        f.flush()?;
+        Ok(())
+    }
+}

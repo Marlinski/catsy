@@ -46,13 +46,13 @@ pub struct W<'a> {
 }
 
 impl<'a> W<'a> {
-    fn new(m: Matrix<'a>, pack: bool) -> Self {
+    pub fn new(m: Matrix<'a>, pack: bool) -> Self {
         W { p: if pack { Packed::pack(&m) } else { None }, m }
     }
 }
 
 /// y[i][t] = mats[i] · xs[t]; all packed → one dispatch with shared activations.
-fn mm(ws: &[&W], xs: &[&[f32]]) -> Vec<Vec<Vec<f32>>> {
+pub fn mm(ws: &[&W], xs: &[&[f32]]) -> Vec<Vec<Vec<f32>>> {
     let mut outs: Vec<Vec<Vec<f32>>> = ws.iter().map(|_| vec![]).collect();
     if ws.iter().all(|w| w.p.is_some()) {
         let acts = PairedActs::new(xs);

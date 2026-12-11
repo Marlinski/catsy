@@ -249,6 +249,41 @@ impl TextGenerator for NativeLocal {
     }
 }
 
+// ---- speech to text -----------------------------------------------------------
+
+/// Catsy's own Whisper (GGUF from `whisper_convert`).
+#[derive(uniffi::Object)]
+pub struct SpeechToText(catsy_infer::whisper::Stt);
+
+#[uniffi::export]
+impl SpeechToText {
+    #[uniffi::constructor]
+    pub fn open(path: String) -> Result<Arc<Self>, CatsyError> {
+        let t = std::time::Instant::now();
+        let s = catsy_infer::whisper::Stt::open(std::path::Path::new(&path))?;
+        log_info(&format!("whisper loaded in {} ms", t.elapsed().as_millis()));
+        Ok(Arc::new(SpeechToText(s)))
+    }
+
+    /// `pcm16`: 16 kHz mono, little-endian i16. `language`: "fr", "en"… or None to detect.
+    pub fn transcribe(&self, pcm16: Vec<u8>, language: Option<String>) -> Result<String, CatsyError> {
+        let pcm: Vec<f32> = pcm16.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        let opt = catsy_infer::whisper::Options { language: language.filter(|l| !l.is_empty()), ..Default::default() };
+        let (text, tm) = self.0.transcribe(&pcm, &opt)?;
+        log_info(&format!(
+            "stt: {:.2} s audio → {} ms (mel {:.0}, encoder {:.0} over {} frames, decoder {:.0} for {} tokens)",
+            pcm.len() as f64 / 16000.0,
+            (tm.mel_ms + tm.encoder_ms + tm.decoder_ms) as u64,
+            tm.mel_ms,
+            tm.encoder_ms,
+            tm.frames,
+            tm.decoder_ms,
+            tm.tokens
+        ));
+        Ok(text)
+    }
+}
+
 // ---- the companion ----------------------------------------------------------
 
 #[derive(uniffi::Object)]

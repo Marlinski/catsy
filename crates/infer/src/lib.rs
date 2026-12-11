@@ -12,3 +12,4 @@ pub mod pool;
 pub mod session;
 pub mod quant;
 pub mod tokenizer;
+pub mod whisper;

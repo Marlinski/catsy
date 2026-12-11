@@ -253,6 +253,7 @@ dependencies = [
  "anyhow",
  "libc",
  "memmap2",
+ "serde_json",
  "tempfile",
 ]
 

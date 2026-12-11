@@ -75,6 +75,7 @@ pub fn par_each_mut<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) 
 
 /// 4×4 dot products: `out[a][c] = qs[a] · ks[c]` (all the same length).
 /// 16 independent accumulators keep both FMA pipes busy.
+#[allow(unused_variables)]
 pub fn dot4x4(qs: [&[f32]; 4], ks: [&[f32]; 4]) -> [[f32; 4]; 4] {
     let d = qs[0].len();
     #[cfg(target_arch = "aarch64")]
@@ -103,6 +104,7 @@ pub fn dot4x4(qs: [&[f32]; 4], ks: [&[f32]; 4]) -> [[f32; 4]; 4] {
 /// `accs[a] += Σ_j ws[a][j] · vs[j]` for up to 4 accumulators (extra weight
 /// rows are ignored). Output dims go 16 at a time so each loaded V vector
 /// feeds one FMA per accumulator, all in registers.
+#[allow(unused_variables)]
 pub fn weighted_sum4(accs: &mut [&mut [f32]], ws: [&[f32]; 4], vs: &[&[f32]]) {
     let m = accs.len();
     let d = accs.first().map(|a| a.len()).unwrap_or(0);

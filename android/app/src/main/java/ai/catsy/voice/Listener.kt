@@ -46,7 +46,7 @@ class Listener(private val ctx: Context) {
         discard = false
         Engine.setListening(true)
         // load Whisper while the user talks, not after
-        thread(name = "catsy-ear-warmup", isDaemon = true) { runCatching { Ears.recognizer(ctx) } }
+        thread(name = "catsy-ear-warmup", isDaemon = true) { runCatching { Ears.native(ctx) ?: Ears.recognizer(ctx) } }
         worker = thread(name = "catsy-ear", isDaemon = true) {
             try {
                 listen()
@@ -142,6 +142,13 @@ class Listener(private val ctx: Context) {
         synchronized(parts) { parts.filter { it.isDone }.joinToString(" ") { runCatching { it.get() }.getOrDefault("") }.trim() }
 
     private fun transcribe(samples: FloatArray, rate: Int): String {
+        Ears.native(ctx)?.let { stt ->
+            val pcm = java.nio.ByteBuffer.allocate(samples.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            for (v in samples) pcm.putShort((v.coerceIn(-1f, 1f) * 32767).toInt().toShort())
+            val t = runCatching { stt.transcribe(pcm.array(), null) }.getOrElse { Log.e("Catsy", "ears: native stt failed", it); "" }
+            val clean = t.trim().trimStart('-', '–', ' ').trim()
+            return if (Hallucination.matches(clean)) "" else clean
+        }
         val asr = Ears.recognizer(ctx)
         val stream = asr.createStream()
         stream.acceptWaveform(samples, rate)
@@ -186,7 +193,7 @@ class Listener(private val ctx: Context) {
 }
 
 /** Whisper and VAD stay loaded once used: loading takes seconds, decoding doesn't. */
-private object Ears {
+internal object Ears {
     private var vad: Vad? = null
     private var asr: OfflineRecognizer? = null
 
@@ -206,6 +213,20 @@ private object Ears {
             numThreads = 1,
         ),
     ).also { vad = it }
+
+    private var nativeStt: uniffi.catsy_ffi.SpeechToText? = null
+    private var nativeTried = false
+
+    /** Catsy's own Whisper, when its model is installed (preferred over sherpa's). */
+    @Synchronized
+    fun native(ctx: Context): uniffi.catsy_ffi.SpeechToText? {
+        if (nativeTried) return nativeStt
+        nativeTried = true
+        val f = SpeechModels.nativeWhisper(ctx)
+        if (!f.exists()) return null
+        nativeStt = runCatching { uniffi.catsy_ffi.SpeechToText.open(f.path) }.onFailure { Log.e("Catsy", "ears: native whisper failed to load", it) }.getOrNull()
+        return nativeStt
+    }
 
     @Synchronized
     fun recognizer(ctx: Context): OfflineRecognizer = asr ?: run {
@@ -237,6 +258,7 @@ object SpeechModels {
 
     fun root(ctx: Context) = File(ctx.filesDir, "asr")
     fun vad(ctx: Context) = File(root(ctx), "silero_vad.onnx")
+    fun nativeWhisper(ctx: Context) = File(root(ctx), "whisper-small-q8.gguf")
 
     fun whisper(ctx: Context): Whisper {
         val dir = root(ctx).listFiles()?.firstOrNull { it.isDirectory && it.name.contains("whisper") } ?: error("no whisper model")
@@ -245,5 +267,5 @@ object SpeechModels {
         return Whisper(pick("encoder"), pick("decoder"), files.first { it.name.endsWith("tokens.txt") })
     }
 
-    fun installed(ctx: Context) = vad(ctx).exists() && runCatching { whisper(ctx) }.isSuccess
+    fun installed(ctx: Context) = vad(ctx).exists() && (nativeWhisper(ctx).exists() || runCatching { whisper(ctx) }.isSuccess)
 }
