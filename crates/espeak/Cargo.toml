@@ -1,0 +1,14 @@
+[package]
+name = "catsy-espeak"
+version = "0.1.0"
+edition = "2024"
+description = "Text to phonemes with espeak-ng (statically linked), for catsy's TTS."
+# espeak-ng is GPL-3.0-or-later; anything linking this crate is a combined work under it.
+license = "GPL-3.0-or-later"
+build = "build.rs"
+
+[dependencies]
+anyhow = "1"
+
+[dev-dependencies]
+catsy-infer = { path = "../infer" }

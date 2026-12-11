@@ -776,6 +776,39 @@ impl Albert {
     }
 }
 
+/// espeak-ng IPA (stress marks, '^' ties) → Kokoro v1.0's phoneme alphabet,
+/// as misaki's `EspeakG2P` does it: tied diphthongs and affricates become
+/// single symbols, then ties, hyphens and language-switch flags like `(en)`
+/// are dropped.
+pub fn from_espeak(ps: &str) -> String {
+    // misaki applies these in sorted order of the espeak spelling
+    const E2M: [(&str, &str); 11] = [
+        ("a^ɪ", "I"), ("a^ʊ", "W"), ("d^z", "ʣ"), ("d^ʒ", "ʤ"), ("e^ɪ", "A"), ("o^ʊ", "O"),
+        ("s^s", "S"), ("t^s", "ʦ"), ("t^ʃ", "ʧ"), ("ə^ʊ", "Q"), ("ɔ^ɪ", "Y"),
+    ];
+    let mut s = ps.to_string();
+    for (from, to) in E2M {
+        s = s.replace(from, to);
+    }
+    let s = s.replace(['^', '-'], "");
+    // language-switch flags: "(en)", "(fr)", "(en-us)"…
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find('(') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 1..];
+        match tail.find(')') {
+            Some(j) if (2..=6).contains(&j) && tail[..j].chars().all(|c| c.is_ascii_lowercase() || c == '-') => rest = &tail[j + 1..],
+            _ => {
+                out.push('(');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Timing {
     pub phonemes: usize,
@@ -1214,5 +1247,14 @@ impl Kokoro {
     /// file is not kept mapped).
     pub fn open(path: &std::path::Path) -> Result<Self> {
         Kokoro::load(&Gguf::open(path)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn espeak_spellings_map_to_kokoro() {
+        assert_eq!(super::from_espeak("t^ʃaw (en)hˈɛlo^ʊ(fr) d^ʒi-ɛ."), "ʧaw hˈɛlO dʒiɛ.".replace("dʒ", "ʤ"));
+        assert_eq!(super::from_espeak("bɔ̃ʒˈuʁ (vʁɛmɑ̃)"), "bɔ̃ʒˈuʁ (vʁɛmɑ̃)");
     }
 }
